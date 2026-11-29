@@ -3,8 +3,9 @@ const http = require("http");
 const BOT_TOKEN = process.env.BOT_TOKEN;
 
 const START_TELEGRAM_BOT = process.env.START_TELEGRAM_BOT !== "false";
+let telegramBot = null;
 if (START_TELEGRAM_BOT && BOT_TOKEN) {
-  require("./bot");
+  telegramBot = require("./bot");
 } else {
   console.log("Telegram Bot not started:", !BOT_TOKEN ? "BOT_TOKEN missing" : "disabled by environment");
 }
@@ -171,16 +172,34 @@ async function testDatabase() {
     console.log("DATABASE ERROR:", error.message);
   }
 }
-testDatabase();
+// testDatabase(); removed; initDatabase handles DB startup
 
 async function initDatabase() {
   try {
     await pool.query(`
+
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         telegram_id BIGINT UNIQUE NOT NULL,
         created_at TIMESTAMP DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS tronlink_auth_challenges (
+        action_id UUID PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        purpose VARCHAR(10) NOT NULL CHECK (purpose IN ('LOGIN', 'SIGN')),
+        expected_address TEXT,
+        challenge_message TEXT,
+        verified_address TEXT,
+        status VARCHAR(15) NOT NULL DEFAULT 'PENDING',
+        callback_code INTEGER,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMP NOT NULL,
+        consumed_at TIMESTAMP
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tronlink_challenges_user
+      ON tronlink_auth_challenges(user_id, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS wallets (
         id SERIAL PRIMARY KEY,
@@ -197,6 +216,9 @@ async function initDatabase() {
 
       ALTER TABLE wallets
       ADD COLUMN IF NOT EXISTS auto_trade_enabled BOOLEAN DEFAULT FALSE;
+
+      ALTER TABLE wallets
+      ADD COLUMN IF NOT EXISTS trading_mode VARCHAR(10) NOT NULL DEFAULT 'LOW';
 
 
       ALTER TABLE wallets
@@ -246,6 +268,31 @@ async function initDatabase() {
       ALTER TABLE trades
       ADD COLUMN IF NOT EXISTS reconciliation_status VARCHAR(30) NOT NULL DEFAULT 'PENDING';
 
+      CREATE TABLE IF NOT EXISTS auto_trade_orders (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        trade_id INTEGER REFERENCES trades(id),
+        side VARCHAR(10) NOT NULL CHECK (side IN ('BUY', 'SELL')),
+        symbol VARCHAR(20) NOT NULL DEFAULT 'BTC/USDT',
+        idempotency_key TEXT NOT NULL UNIQUE,
+        requested_amount NUMERIC(20,8) NOT NULL,
+        reserved_amount NUMERIC(20,8) NOT NULL DEFAULT 0,
+        executed_qty NUMERIC(20,8) NOT NULL DEFAULT 0,
+        executed_price NUMERIC(20,8),
+        executed_sum NUMERIC(20,8) NOT NULL DEFAULT 0,
+        wallex_order_id TEXT UNIQUE,
+        wallex_status VARCHAR(50),
+        status VARCHAR(30) NOT NULL DEFAULT 'RESERVED',
+        realized_profit NUMERIC(20,8) NOT NULL DEFAULT 0,
+        request_data JSONB,
+        response_data JSONB,
+        error_message TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        submitted_at TIMESTAMP,
+        completed_at TIMESTAMP
+      );
+
       INSERT INTO users (telegram_id)
       VALUES (999999999)
       ON CONFLICT (telegram_id) DO NOTHING;
@@ -260,10 +307,11 @@ async function initDatabase() {
     console.log("DATABASE TABLES OK");
   } catch (error) {
     console.log("DATABASE INIT ERROR:", error);
+    throw error;
   }
 }
 
-initDatabase();
+// Database initialization is awaited before server startup.
 // =========================
 // Read JSON Request Body
 // =========================
@@ -1369,8 +1417,11 @@ async function executeAutoTradeSell(userId) {
   realOrderLock = true;
 
   let client;
+  let autoTradeOrderId = null;
+  let wallexResponseData = null;
 
   let wallexOrderId = null;
+  let wallexRequestStarted = false;
   let executedQty = 0;
   let executedPrice = 0;
   let sellValue = 0;
@@ -1378,6 +1429,8 @@ async function executeAutoTradeSell(userId) {
 
   try {
     client = await pool.connect();
+
+    await client.query("BEGIN");
 
     const tradeResult =
       await client.query(`
@@ -1396,9 +1449,11 @@ async function executeAutoTradeSell(userId) {
           AND status = 'OPEN'
         ORDER BY id DESC
         LIMIT 1
+        FOR UPDATE
       `, [userId]);
 
     if (tradeResult.rows.length === 0) {
+      await client.query("ROLLBACK");
       return {
         ok: false,
         message: "No open trade found"
@@ -1407,10 +1462,33 @@ async function executeAutoTradeSell(userId) {
 
     const trade = tradeResult.rows[0];
 
+    const activeOrderResult = await client.query(`
+      SELECT id, status
+      FROM auto_trade_orders
+      WHERE trade_id = $1
+        AND side = 'SELL'
+        AND status IN ('RESERVED', 'SUBMITTED', 'RECONCILIATION_REQUIRED')
+      LIMIT 1
+    `, [trade.id]);
+
+    if (activeOrderResult.rows.length > 0) {
+      await client.query("ROLLBACK");
+      return {
+        ok: false,
+        action: "SELL_BLOCKED",
+        status: activeOrderResult.rows[0].status,
+        message: "An existing SELL order requires reconciliation"
+      };
+    }
+
     const quantity = Number(trade.quantity);
     const buyAmount = Number(trade.amount);
 
-    if (!Number.isFinite(quantity) || quantity <= 0) {
+    if (
+      !Number.isFinite(quantity) || quantity <= 0 ||
+      !Number.isFinite(buyAmount) || buyAmount <= 0
+    ) {
+      await client.query("ROLLBACK");
       return {
         ok: false,
         message: "Invalid BTC quantity"
@@ -1425,6 +1503,7 @@ async function executeAutoTradeSell(userId) {
       Number(otcQuote.price);
 
     if (!Number.isFinite(sellPrice) || sellPrice <= 0) {
+      await client.query("ROLLBACK");
       return {
         ok: false,
         message: "Invalid Wallex OTC SELL price"
@@ -1442,34 +1521,105 @@ async function executeAutoTradeSell(userId) {
         wallexBalance.btcLocked
       );
 
-    const sellQuantity =
-      Math.min(
-        quantity,
-        wallexAvailableBTC
-      );
-
     if (
-      !Number.isFinite(sellQuantity) ||
-      sellQuantity <= 0
+
+
+      !Number.isFinite(wallexAvailableBTC) ||
+
+
+      wallexAvailableBTC + 1e-8 < quantity
+
+
     ) {
+
+
+      await client.query("ROLLBACK");
+
+
       return {
+
+
         ok: false,
-        message: "Insufficient Wallex BTC balance"
+
+
+        message: "Insufficient Wallex BTC balance for full sale"
+
+
       };
+
+
     }
 
-    // ارسال SELL واقعی به Wallex
+    const sellQuantity = quantity;
+
+    const requestData = {
+      symbol: "BTCUSDT",
+      side: "SELL",
+      amount: sellQuantity.toFixed(8)
+    };
+
+    const orderInsert = await client.query(`
+      INSERT INTO auto_trade_orders
+        (user_id, trade_id, side, symbol, idempotency_key,
+         requested_amount, reserved_amount, status, request_data)
+      VALUES ($1, $2, 'SELL', $3, $4, $5, 0, 'RESERVED', $6::jsonb)
+      RETURNING id
+    `, [
+      userId,
+      trade.id,
+      trade.symbol || "BTC/USDT",
+      require("crypto").randomUUID(),
+      sellQuantity,
+      JSON.stringify(requestData)
+    ]);
+
+    autoTradeOrderId = orderInsert.rows[0].id;
+    await client.query("COMMIT");
+
+    const submittedOrder = await client.query(`
+      UPDATE auto_trade_orders
+      SET status = 'SUBMITTED',
+          submitted_at = NOW(),
+          updated_at = NOW()
+      WHERE id = $1 AND status = 'RESERVED'
+    `, [autoTradeOrderId]);
+
+    if (submittedOrder.rowCount !== 1) {
+      throw new Error("SELL order submission update failed");
+    }
+
+    // Mark uncertainty only when the HTTP request is about to start.
     const wallexResult =
-      await placeWallexOtcSell(sellQuantity);
+      await placeWallexOtcSell(sellQuantity, () => {
+        wallexRequestStarted = true;
+      });
+    wallexResponseData = wallexResult || null;
+
+    const wallexPersistResult = await pool.query(`
+      UPDATE auto_trade_orders
+      SET wallex_order_id = COALESCE($1, wallex_order_id),
+          wallex_status = $2,
+          response_data = $3::jsonb,
+          updated_at = NOW()
+      WHERE id = $4 AND status = 'SUBMITTED'
+    `, [
+      wallexResult?.result?.clientOrderId || null,
+      wallexResult?.result?.status || null,
+      JSON.stringify(wallexResult ?? null),
+      autoTradeOrderId
+    ]);
+
+    if (wallexPersistResult.rowCount !== 1) {
+      throw new Error("SELL Wallex response persistence failed; reconciliation required");
+    }
 
     const wallexOrder =
       wallexResult?.result;
 
     if (!wallexOrder) {
-      return {
-        ok: false,
-        message: "Wallex SELL response missing"
-      };
+      throw new Error(
+        "Wallex SELL response missing; reconciliation required"
+      );
     }
 
     wallexOrderId =
@@ -1478,42 +1628,66 @@ async function executeAutoTradeSell(userId) {
     executedQty =
       Number(wallexOrder.executedQty || 0);
 
-    executedPrice =
-      Number(
-        wallexOrder.executedPrice || sellPrice
-      );
-
-    sellValue =
-      Number(
-        wallexOrder.executedSum ||
-        (executedQty * executedPrice)
-      );
-
-    wallexOrderStatus =
-      wallexOrder.status || null;
+    executedPrice = Number(wallexOrder.executedPrice);
+    sellValue = Number(wallexOrder.executedSum);
+    wallexOrderStatus = wallexOrder.status || null;
 
     if (
+      wallexOrderStatus !== "FILLED" ||
+      Number(wallexOrder.executedPercent) !== 100 ||
+      wallexOrder.active !== false ||
+      !wallexOrderId ||
       !Number.isFinite(executedQty) ||
-      executedQty <= 0
-    ) {
-      return {
-        ok: false,
-        message: "Wallex SELL was not executed"
-      };
-    }
-
-    if (
+      executedQty <= 0 ||
+      Math.abs(executedQty - sellQuantity) > 0.00000001 ||
+      !Number.isFinite(executedPrice) ||
+      executedPrice <= 0 ||
       !Number.isFinite(sellValue) ||
       sellValue <= 0
     ) {
-      return {
-        ok: false,
-        message: "Invalid Wallex SELL value"
-      };
+      throw new Error("Wallex SELL not fully confirmed; reconciliation required");
     }
 
-    const profit =
-      sellValue - buyAmount;
+    const fills = wallexOrder.fills;
+
+    if (!Array.isArray(fills) || fills.length === 0) {
+      throw new Error("Wallex SELL fee data missing; reconciliation required");
+    }
+
+    let grossFillQty = 0;
+    let feeUSDT = 0;
+
+    for (const fill of fills) {
+      const fillQty = Number(fill.quantity);
+      const fee = Number(fill.fee);
+      const feeAsset = String(fill.feeAsset || "").toUpperCase();
+
+      if (
+        !Number.isFinite(fillQty) || fillQty <= 0 ||
+        !Number.isFinite(fee) || fee < 0
+      ) {
+        throw new Error("Invalid Wallex SELL fill data");
+      }
+
+      grossFillQty += fillQty;
+
+      if (feeAsset === "USDT") {
+        feeUSDT += fee;
+      } else {
+        throw new Error("Unsupported SELL fee asset; reconciliation required");
+      }
+    }
+
+    if (
+      Math.abs(grossFillQty - executedQty) > 0.00000001 ||
+      !Number.isFinite(feeUSDT) ||
+      feeUSDT >= sellValue
+    ) {
+      throw new Error("Wallex SELL fill or fee mismatch");
+    }
+
+    const netSellValue = sellValue - feeUSDT;
+    const profit = netSellValue - buyAmount;
 
     await client.query("BEGIN");
 
@@ -1531,11 +1705,7 @@ async function executeAutoTradeSell(userId) {
 
     if (walletResult.rows.length === 0) {
       await client.query("ROLLBACK");
-
-      return {
-        ok: false,
-        message: "Wallet not found"
-      };
+      throw new Error("Wallet not found after confirmed Wallex SELL");
     }
 
     const wallet = walletResult.rows[0];
@@ -1545,6 +1715,14 @@ async function executeAutoTradeSell(userId) {
 
     const lockedBalance =
       Number(wallet.locked_balance);
+
+    if (
+      !Number.isFinite(balance) || balance < 0 ||
+      !Number.isFinite(lockedBalance) ||
+      lockedBalance + 1e-8 < buyAmount
+    ) {
+      throw new Error("SELL locked balance mismatch; reconciliation required");
+    }
 
     const newLockedBalance =
       Math.max(
@@ -1585,14 +1763,18 @@ async function executeAutoTradeSell(userId) {
       `, [
         executedPrice,
         executedQty,
-        sellValue,
+        netSellValue,
         profit,
         wallexOrderId,
         wallexOrderStatus,
         trade.id
       ]);
 
-    await client.query(`
+    if (closedTradeResult.rowCount !== 1) {
+      throw new Error("SELL trade closure failed; reconciliation required");
+    }
+
+    const updatedWallet = await client.query(`
       UPDATE wallets
       SET
         balance = $1,
@@ -1604,6 +1786,10 @@ async function executeAutoTradeSell(userId) {
       newLockedBalance,
       wallet.id
     ]);
+
+    if (updatedWallet.rowCount !== 1) {
+      throw new Error("SELL wallet update failed; reconciliation required");
+    }
 
     await client.query(`
       INSERT INTO wallet_transactions
@@ -1626,9 +1812,35 @@ async function executeAutoTradeSell(userId) {
         )
     `, [
       userId,
-      sellValue,
+      netSellValue,
       wallet.currency
     ]);
+
+    const completedOrder = await client.query(`
+      UPDATE auto_trade_orders
+      SET executed_qty = $1,
+          executed_price = $2,
+          executed_sum = $3,
+          wallex_order_id = $4,
+          wallex_status = $5,
+          status = 'COMPLETED',
+          response_data = $6::jsonb,
+          updated_at = NOW(),
+          completed_at = NOW()
+      WHERE id = $7 AND status = 'SUBMITTED'
+    `, [
+      executedQty,
+      executedPrice,
+      sellValue,
+      wallexOrderId,
+      wallexOrderStatus,
+      JSON.stringify(wallexResponseData),
+      autoTradeOrderId
+    ]);
+
+    if (completedOrder.rowCount !== 1) {
+      throw new Error("SELL order completion update failed; reconciliation required");
+    }
 
     await client.query("COMMIT");
 
@@ -1642,7 +1854,9 @@ async function executeAutoTradeSell(userId) {
       userId,
       wallexOrderId,
       sellPrice: executedPrice,
-      sellValue,
+      sellValue: netSellValue,
+      grossSellValue: sellValue,
+      feeUSDT,
       quantity: executedQty,
       profit,
       status: wallexOrder.status,
@@ -1665,6 +1879,48 @@ async function executeAutoTradeSell(userId) {
       } catch (_) {}
     }
 
+    if (autoTradeOrderId) {
+      try {
+        if (client) {
+          client.release();
+          client = null;
+        }
+        client = await pool.connect();
+
+        await client.query(`
+          UPDATE auto_trade_orders
+          SET status = CASE
+                WHEN $1 THEN 'RECONCILIATION_REQUIRED'
+                ELSE 'FAILED'
+              END,
+              wallex_order_id = COALESCE($2, wallex_order_id),
+              wallex_status = COALESCE($3, wallex_status),
+              executed_qty = $4,
+              executed_price = $5,
+              executed_sum = $6,
+              response_data = CASE
+                WHEN $7::jsonb IS NULL THEN response_data
+                ELSE $7::jsonb
+              END,
+              error_message = $8,
+              updated_at = NOW()
+          WHERE id = $9 AND status <> 'COMPLETED'
+        `, [
+          wallexRequestStarted,
+          wallexOrderId,
+          wallexOrderStatus,
+          executedQty,
+          executedPrice,
+          sellValue,
+          wallexResponseData ? JSON.stringify(wallexResponseData) : null,
+          error.message,
+          autoTradeOrderId
+        ]);
+      } catch (updateError) {
+        console.log("AUTO TRADE SELL ORDER STATUS UPDATE ERROR:", updateError.message);
+      }
+    }
+
     console.log(
       "AUTO TRADE SELL ERROR:",
       error.message,
@@ -1673,13 +1929,13 @@ async function executeAutoTradeSell(userId) {
         : ""
     );
 
-    if (wallexOrderId) {
+    if (wallexOrderId || wallexRequestStarted) {
       return {
         ok: false,
         action: "SELL",
         status: "RECONCILIATION_REQUIRED",
         message:
-          "Wallex SELL executed but local database update failed. Manual reconciliation required.",
+          "Wallex SELL outcome is unknown or local database update failed. Manual reconciliation required.",
         wallexOrderId,
         wallexOrderStatus,
         executedQty,
@@ -1909,7 +2165,8 @@ async function getWallexOtcBuyPrice() {
 // =========================
 // Wallex OTC BUY - REAL ORDER
 // =========================
-async function placeWallexOtcBuy(amount) {
+async function placeWallexOtcBuy(amount, onRequestStart = () => {}) {
+  if (!REAL_TRADE_ENABLED) throw new Error("REAL TRADING DISABLED");
   if (!WALLEX_API_KEY) {
     throw new Error("WALLEX_API_KEY is not configured");
   }
@@ -1917,6 +2174,8 @@ async function placeWallexOtcBuy(amount) {
   if (!Number.isFinite(amount) || amount < 2) {
     throw new Error("Invalid OTC BUY amount: minimum is 2 USDT");
   }
+
+  onRequestStart();
 
   const response = await fetch(
     "https://api.wallex.ir/v1/account/otc/orders",
@@ -1976,11 +2235,18 @@ async function executeAutoTradeBuy(userId, maxAmount) {
 
   let client;
 
+  let wallexResponseData = null;
   let wallexOrderId = null;
+  let wallexRequestStarted = false;
   let executedQty = 0;
   let executedPrice = 0;
   let executedSum = 0;
   let wallexOrderStatus = null;
+  let amount = 0;
+  let reservationAmount = 0;
+  let reservationWalletId = null;
+  let autoTradeOrderId = null;
+  let reservationCreated = false;
 
   try {
     if (!Number.isFinite(Number(maxAmount)) || Number(maxAmount) < 2) {
@@ -1989,37 +2255,6 @@ async function executeAutoTradeBuy(userId, maxAmount) {
         message: "Invalid auto trade BUY amount"
       };
     }
-
-    // بررسی موجودی داخلی کاربر قبل از هر سفارش واقعی
-    const walletCheck = await pool.query(`
-      SELECT
-        id,
-        balance,
-        locked_balance,
-        currency
-      FROM wallets
-      WHERE user_id = $1
-      LIMIT 1
-    `, [userId]);
-
-    if (walletCheck.rows.length === 0) {
-      return {
-        ok: false,
-        message: "Wallet not found"
-      };
-    }
-
-    const internalBalance =
-      Number(walletCheck.rows[0].balance || 0);
-
-    const internalLockedBalance =
-      Number(walletCheck.rows[0].locked_balance || 0);
-
-    const internalAvailableUSDT =
-      Math.max(
-        0,
-        internalBalance - internalLockedBalance
-      );
 
     const wallexBalance =
       await getWallexTradingBalance();
@@ -2030,20 +2265,6 @@ async function executeAutoTradeBuy(userId, maxAmount) {
         wallexBalance.usdtValue -
         wallexBalance.usdtLocked
       );
-
-    const amount = Math.min(
-      Number(maxAmount),
-      internalAvailableUSDT,
-      wallexAvailableUSDT
-    );
-
-    if (amount < 2) {
-      return {
-        ok: false,
-        message:
-          "Insufficient available USDT balance"
-      };
-    }
 
     const otcQuote =
       await getWallexOtcBuyPrice();
@@ -2060,15 +2281,134 @@ async function executeAutoTradeBuy(userId, maxAmount) {
       };
     }
 
-    const wallexResult = await placeWallexOtcBuy(amount);
+    // رزرو اتمیک موجودی پیش از ارسال سفارش به والکس
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    const reservationWalletResult = await client.query(`
+      SELECT id, balance, locked_balance, currency
+      FROM wallets
+      WHERE user_id = $1
+      FOR UPDATE
+    `, [userId]);
+
+    if (reservationWalletResult.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return { ok: false, message: "Wallet not found" };
+    }
+
+    const reservationWallet = reservationWalletResult.rows[0];
+
+    const activeBuyOrder = await client.query(`
+      SELECT id, status
+      FROM auto_trade_orders
+      WHERE user_id = $1
+        AND side = 'BUY'
+        AND status IN ('RESERVED', 'SUBMITTED', 'RECONCILIATION_REQUIRED')
+      ORDER BY id DESC
+      LIMIT 1
+      FOR UPDATE
+    `, [userId]);
+
+    if (activeBuyOrder.rows.length > 0) {
+      await client.query("ROLLBACK");
+      return {
+        ok: false,
+        action: "BUY_RECONCILIATION_BLOCKED",
+        message: "An earlier BUY order is still active or requires reconciliation"
+      };
+    }
+
+    const reservationBalance = Number(reservationWallet.balance);
+    const reservationLockedBalance = Number(reservationWallet.locked_balance);
+    const internalAvailableUSDT =
+      Math.max(0, reservationBalance - reservationLockedBalance);
+
+    amount = Math.min(
+      Number(maxAmount),
+      internalAvailableUSDT,
+      wallexAvailableUSDT
+    );
+
+    if (!Number.isFinite(amount) || amount < 2) {
+      await client.query("ROLLBACK");
+      return {
+        ok: false,
+        message: "Insufficient available USDT balance"
+      };
+    }
+
+    reservationAmount = amount;
+    reservationWalletId = reservationWallet.id;
+
+    const idempotencyKey = crypto.randomUUID();
+
+    const orderInsert = await client.query(`
+      INSERT INTO auto_trade_orders
+        (user_id, side, symbol, idempotency_key,
+         requested_amount, reserved_amount, status)
+      VALUES ($1, 'BUY', 'BTC/USDT', $2, $3, $3, 'RESERVED')
+      RETURNING id
+    `, [userId, idempotencyKey, amount]);
+
+    autoTradeOrderId = orderInsert.rows[0].id;
+
+    const reservedWallet = await client.query(`
+      UPDATE wallets
+      SET locked_balance = locked_balance + $1,
+          updated_at = NOW()
+      WHERE id = $2
+    `, [amount, reservationWallet.id]);
+
+    if (reservedWallet.rowCount !== 1) {
+      throw new Error("BUY reservation wallet update failed");
+    }
+
+    await client.query("COMMIT");
+    reservationCreated = true;
+
+    const submittedOrder = await client.query(`
+      UPDATE auto_trade_orders
+      SET status = 'SUBMITTED',
+          submitted_at = NOW(),
+          updated_at = NOW()
+      WHERE id = $1 AND status = 'RESERVED'
+    `, [autoTradeOrderId]);
+
+    if (submittedOrder.rowCount !== 1) {
+      throw new Error("BUY order submission update failed");
+    }
+
+    client.release();
+    client = null;
+
+    const wallexResult = await placeWallexOtcBuy(amount, () => {
+      wallexRequestStarted = true;
+    });
+    wallexResponseData = wallexResult || null;
+
+    const wallexPersistResult = await pool.query(`
+      UPDATE auto_trade_orders
+      SET wallex_order_id = COALESCE($1, wallex_order_id),
+          wallex_status = $2,
+          response_data = $3::jsonb,
+          updated_at = NOW()
+      WHERE id = $4 AND status = 'SUBMITTED'
+    `, [
+      wallexResult?.result?.clientOrderId || null,
+      wallexResult?.result?.status || null,
+      JSON.stringify(wallexResponseData ?? null),
+      autoTradeOrderId
+    ]);
+
+    if (wallexPersistResult.rowCount !== 1) {
+      throw new Error("BUY Wallex response persistence failed; reconciliation required");
+    }
 
     const wallexOrder = wallexResult?.result;
 
     if (!wallexOrder) {
-      return {
-        ok: false,
-        message: "Wallex BUY response missing"
-      };
+      throw new Error("Wallex BUY response missing; reconciliation required");
     }
 
     wallexOrderId =
@@ -2083,35 +2423,90 @@ async function executeAutoTradeBuy(userId, maxAmount) {
         otcQuote.price
       );
 
-    executedSum =
-      Number(
-        wallexOrder.executedSum ||
-        (executedQty * executedPrice)
-      );
+    executedSum = Number(wallexOrder.executedSum);
 
     wallexOrderStatus =
       wallexOrder.status || null;
 
     if (
+      wallexOrder.status !== "FILLED" ||
+      Number(wallexOrder.executedPercent) !== 100 ||
+      wallexOrder.active !== false ||
+      !wallexOrder.clientOrderId
+    ) {
+      throw new Error("Wallex BUY is not fully confirmed; reconciliation required");
+    }
+
+    if (
       !Number.isFinite(executedQty) ||
       executedQty <= 0
     ) {
-      return {
-        ok: false,
-        message: "Wallex BUY was not executed",
-        wallexOrderId
-      };
+      throw new Error("Wallex BUY execution is unconfirmed");
     }
 
     if (
       !Number.isFinite(executedSum) ||
       executedSum <= 0
     ) {
-      return {
-        ok: false,
-        message: "Invalid Wallex BUY value",
-        wallexOrderId
-      };
+      throw new Error("Invalid Wallex BUY value; reconciliation required");
+    }
+
+    const fills = wallexOrder.fills;
+
+    if (!Array.isArray(fills) || fills.length === 0) {
+      throw new Error("Wallex BUY fee data missing; reconciliation required");
+    }
+
+    let grossFillQty = 0;
+    let feeBTC = 0;
+    let feeUSDT = 0;
+
+    for (const fill of fills) {
+      const fillQty = Number(fill.quantity);
+      const fee = Number(fill.fee);
+      const feeAsset = String(fill.feeAsset || "").toUpperCase();
+
+      if (
+        !Number.isFinite(fillQty) ||
+        fillQty <= 0 ||
+        !Number.isFinite(fee) ||
+        fee < 0
+      ) {
+        throw new Error("Invalid Wallex BUY fill data");
+      }
+
+      grossFillQty += fillQty;
+
+      if (feeAsset === "BTC") {
+        feeBTC += fee;
+      } else if (feeAsset === "USDT") {
+        feeUSDT += fee;
+      } else {
+        throw new Error("Unsupported BUY fee asset; reconciliation required");
+      }
+    }
+
+    if (
+      Math.abs(grossFillQty - executedQty) > 0.00000001 ||
+      feeBTC >= executedQty
+    ) {
+      throw new Error("Wallex BUY fill quantity mismatch");
+    }
+
+    executedQty -= feeBTC;
+    executedSum += feeUSDT;
+    executedPrice = executedSum / executedQty;
+
+    if (
+      !Number.isFinite(executedQty) ||
+      executedQty <= 0 ||
+      !Number.isFinite(executedSum) ||
+      executedSum <= 0 ||
+      executedSum > reservationAmount + 0.00000001 ||
+      !Number.isFinite(executedPrice) ||
+      executedPrice <= 0
+    ) {
+      throw new Error("Invalid net Wallex BUY execution");
     }
 
     client = await pool.connect();
@@ -2131,12 +2526,7 @@ async function executeAutoTradeBuy(userId, maxAmount) {
 
     if (walletResult.rows.length === 0) {
       await client.query("ROLLBACK");
-
-      return {
-        ok: false,
-        message: "Wallet not found after Wallex BUY",
-        wallexOrderId
-      };
+      throw new Error("Wallet not found after confirmed Wallex BUY");
     }
 
     const wallet = walletResult.rows[0];
@@ -2199,10 +2589,47 @@ async function executeAutoTradeBuy(userId, maxAmount) {
       wallexOrderStatus
     ]);
 
-    const newLockedBalance =
-      lockedBalance + executedSum;
+    if (
+      !Number.isFinite(balance) ||
+      balance < 0 ||
+      !Number.isFinite(lockedBalance) ||
+      lockedBalance + 1e-8 < reservationAmount
+    ) {
+      throw new Error("BUY reservation balance mismatch");
+    }
 
-    await client.query(`
+    const completedOrder = await client.query(`
+      UPDATE auto_trade_orders
+      SET trade_id = $1,
+          executed_qty = $2,
+          executed_price = $3,
+          executed_sum = $4,
+          wallex_order_id = $5,
+          wallex_status = $6,
+          status = 'COMPLETED',
+          response_data = $7::jsonb,
+          updated_at = NOW(),
+          completed_at = NOW()
+      WHERE id = $8 AND status = 'SUBMITTED'
+    `, [
+      tradeResult.rows[0].id,
+      executedQty,
+      executedPrice,
+      executedSum,
+      wallexOrderId,
+      wallexOrderStatus,
+      JSON.stringify(wallexOrder),
+      autoTradeOrderId
+    ]);
+
+    if (completedOrder.rowCount !== 1) {
+      throw new Error("BUY order completion update failed; reconciliation required");
+    }
+
+    const newLockedBalance =
+      Math.max(0, lockedBalance - reservationAmount + executedSum);
+
+    const updatedWallet = await client.query(`
       UPDATE wallets
       SET
         locked_balance = $1,
@@ -2212,6 +2639,10 @@ async function executeAutoTradeBuy(userId, maxAmount) {
       newLockedBalance,
       wallet.id
     ]);
+
+    if (updatedWallet.rowCount !== 1) {
+      throw new Error("BUY wallet balance update failed; reconciliation required");
+    }
 
     await client.query(`
       INSERT INTO wallet_transactions
@@ -2271,6 +2702,61 @@ async function executeAutoTradeBuy(userId, maxAmount) {
       } catch (_) {}
     }
 
+    if (reservationCreated && autoTradeOrderId) {
+      try {
+        if (!client) client = await pool.connect();
+
+        if (wallexRequestStarted) {
+          await client.query(`
+            UPDATE auto_trade_orders
+            SET status = 'RECONCILIATION_REQUIRED',
+                wallex_order_id = COALESCE($2, wallex_order_id),
+                wallex_status = COALESCE($3, wallex_status),
+                response_data = CASE
+                  WHEN $4::jsonb IS NULL THEN response_data
+                  ELSE $4::jsonb
+                END,
+                error_message = $1,
+                updated_at = NOW()
+            WHERE id = $5
+              AND status <> 'COMPLETED'
+          `, [
+            error.message,
+            wallexResponseData?.result?.clientOrderId || wallexOrderId,
+            wallexResponseData?.result?.status || wallexOrderStatus,
+            wallexResponseData ? JSON.stringify(wallexResponseData) : null,
+            autoTradeOrderId
+          ]);
+        } else {
+          await client.query("BEGIN");
+          await client.query(`
+            UPDATE wallets
+            SET locked_balance =
+                  GREATEST(0, locked_balance - $1),
+                updated_at = NOW()
+            WHERE id = $2
+          `, [reservationAmount, reservationWalletId]);
+
+          await client.query(`
+            UPDATE auto_trade_orders
+            SET status = 'FAILED',
+                reserved_amount = 0,
+                error_message = $1,
+                updated_at = NOW()
+            WHERE id = $2
+          `, [error.message, autoTradeOrderId]);
+
+          await client.query("COMMIT");
+        }
+      } catch (reconcileError) {
+        try { await client.query("ROLLBACK"); } catch (_) {}
+        console.log(
+          "BUY RESERVATION RECONCILIATION ERROR:",
+          reconcileError.message
+        );
+      }
+    }
+
     console.log(
       "AUTO TRADE BUY ERROR:",
       error.message,
@@ -2279,13 +2765,13 @@ async function executeAutoTradeBuy(userId, maxAmount) {
         : ""
     );
 
-    if (wallexOrderId) {
+    if (wallexOrderId || wallexRequestStarted) {
       return {
         ok: false,
         action: "BUY",
         status: "RECONCILIATION_REQUIRED",
         message:
-          "Wallex BUY executed but local database update failed. Manual reconciliation required.",
+          "Wallex BUY outcome is unknown or local database update failed. Manual reconciliation required.",
         wallexOrderId,
         wallexOrderStatus,
         executedQty,
@@ -2357,7 +2843,8 @@ async function getWallexOtcSellPrice() {
 // =========================
 // Wallex OTC SELL - REAL ORDER
 // =========================
-async function placeWallexOtcSell(amount) {
+async function placeWallexOtcSell(amount, onRequestStart = () => {}) {
+  if (!REAL_TRADE_ENABLED) throw new Error("REAL TRADING DISABLED");
   if (!WALLEX_API_KEY) {
     throw new Error("WALLEX_API_KEY is not configured");
   }
@@ -2365,6 +2852,8 @@ async function placeWallexOtcSell(amount) {
   if (!Number.isFinite(amount) || amount <= 0) {
     throw new Error("Invalid OTC SELL amount");
   }
+
+  onRequestStart();
 
   const response = await fetch(
     "https://api.wallex.ir/v1/account/otc/orders",
@@ -2578,6 +3067,7 @@ async function runUserAutoTrade() {
 }
 
 // =========================
+
 // HTTP Server
 // =========================
 
@@ -2591,7 +3081,7 @@ const server = http.createServer(
 
     res.setHeader(
       "Access-Control-Allow-Methods",
-      "GET, OPTIONS"
+      "GET, POST, OPTIONS"
     );
 
     res.setHeader(
@@ -2686,6 +3176,229 @@ const server = http.createServer(
       return;
     }
 
+    // SECURE TRONLINK CALLBACK
+    if (req.url.split("?")[0] === "/tronlink-callback") {
+      let client;
+
+      try {
+        let payload = {};
+
+        if (req.method === "POST") {
+          const type = String(req.headers["content-type"] || "");
+          if (!type.includes("application/json")) {
+            res.writeHead(415, {"Content-Type":"application/json"});
+            res.end(JSON.stringify({ok:false, message:"JSON required"}));
+            return;
+          }
+          payload = await readJsonBody(req);
+        } else if (req.method === "GET") {
+          const parsed = new URL(req.url, "http://localhost");
+          payload = Object.fromEntries(parsed.searchParams.entries());
+        } else {
+          res.writeHead(405, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Method not allowed"}));
+          return;
+        }
+
+        const actionId = String(payload.actionId || "");
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(actionId)) {
+          res.writeHead(400, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Invalid actionId"}));
+          return;
+        }
+
+        const callbackCode = Number(payload.code);
+        if (!Number.isInteger(callbackCode)) {
+          res.writeHead(400, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Invalid callback code"}));
+          return;
+        }
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+
+        const found = await client.query(
+          `SELECT action_id, user_id, purpose, expected_address,
+                  challenge_message, status, expires_at, consumed_at
+           FROM tronlink_auth_challenges
+           WHERE action_id = $1
+           FOR UPDATE`,
+          [actionId]
+        );
+
+        if (!found.rows.length) {
+          await client.query("ROLLBACK");
+          res.writeHead(404, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Challenge not found"}));
+          return;
+        }
+
+        const challenge = found.rows[0];
+
+        if (challenge.status !== "PENDING" || challenge.consumed_at) {
+          await client.query("ROLLBACK");
+          res.writeHead(409, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Challenge already used"}));
+          return;
+        }
+
+        if (new Date(challenge.expires_at) <= new Date()) {
+          await client.query(
+            `UPDATE tronlink_auth_challenges
+             SET status = 'EXPIRED', consumed_at = NOW()
+             WHERE action_id = $1`,
+            [actionId]
+          );
+          await client.query("COMMIT");
+          res.writeHead(410, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Challenge expired"}));
+          return;
+        }
+
+        if (callbackCode !== 0) {
+          const failedStatus = callbackCode === 300 ? "CANCELLED" : "FAILED";
+          await client.query(
+            `UPDATE tronlink_auth_challenges
+             SET status = $2, callback_code = $3, consumed_at = NOW()
+             WHERE action_id = $1`,
+            [actionId, failedStatus, callbackCode]
+          );
+          await client.query("COMMIT");
+          res.writeHead(200, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:true, status:failedStatus}));
+          return;
+        }
+
+        if (challenge.purpose === "LOGIN") {
+          const address = String(payload.address || "");
+
+          if (!/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address)) {
+            await client.query("ROLLBACK");
+            res.writeHead(400, {"Content-Type":"application/json"});
+            res.end(JSON.stringify({ok:false, message:"Invalid TRON address"}));
+            return;
+          }
+
+          await client.query(
+            `UPDATE tronlink_auth_challenges
+             SET verified_address = $2, callback_code = 0,
+                 status = 'LOGIN_OK', consumed_at = NOW()
+             WHERE action_id = $1`,
+            [actionId, address]
+          );
+
+          await client.query("COMMIT");
+          res.writeHead(200, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:true, status:"LOGIN_OK"}));
+          return;
+        }
+
+        if (challenge.purpose !== "SIGN" ||
+            !challenge.expected_address ||
+            !challenge.challenge_message ||
+            typeof payload.signedData !== "string" ||
+            !payload.signedData.trim()) {
+          await client.query("ROLLBACK");
+          res.writeHead(400, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Invalid signature callback"}));
+          return;
+        }
+
+        const verifier = new TronWeb({
+          fullHost: "https://api.trongrid.io"
+        });
+
+        const signerAddress = await verifier.trx.verifyMessageV2(
+          challenge.challenge_message,
+          payload.signedData
+        );
+
+        if (String(signerAddress) !== String(challenge.expected_address)) {
+          await client.query(
+            `UPDATE tronlink_auth_challenges
+             SET status = 'FAILED', callback_code = 0, consumed_at = NOW()
+             WHERE action_id = $1`,
+            [actionId]
+          );
+          await client.query("COMMIT");
+          res.writeHead(400, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Signature address mismatch"}));
+          return;
+        }
+
+        const userResult = await client.query(
+          `SELECT telegram_id FROM users WHERE id = $1`,
+          [challenge.user_id]
+        );
+
+        if (!userResult.rows.length) {
+          throw new Error("Challenge user not found");
+        }
+
+        const adminAutoApprove = isAdminTelegramUser({
+          id: String(userResult.rows[0].telegram_id)
+        });
+        const addressStatus = adminAutoApprove ? "APPROVED" : "PENDING";
+
+        const walletResult = await client.query(
+          `UPDATE wallets
+           SET tron_address = $1,
+               tron_network = 'TRC20',
+               tron_address_status = $2,
+               tron_address_updated_at = NOW(),
+               tron_address_approved_at =
+                 CASE WHEN $2 = 'APPROVED' THEN NOW() ELSE NULL END,
+               tron_address_approved_by =
+                 CASE WHEN $2 = 'APPROVED' THEN $3::BIGINT ELSE NULL END,
+               updated_at = NOW()
+           WHERE user_id = $4
+           RETURNING id`,
+          [
+            signerAddress,
+            addressStatus,
+            adminAutoApprove ? String(userResult.rows[0].telegram_id) : null,
+            challenge.user_id
+          ]
+        );
+
+        if (!walletResult.rows.length) {
+          throw new Error("Wallet not found for verified user");
+        }
+
+        await client.query(
+          `UPDATE tronlink_auth_challenges
+           SET verified_address = $2, callback_code = 0,
+               status = 'VERIFIED', consumed_at = NOW()
+           WHERE action_id = $1`,
+          [actionId, signerAddress]
+        );
+
+        await client.query("COMMIT");
+        res.writeHead(200, {"Content-Type":"application/json"});
+        res.end(JSON.stringify({
+          ok:true,
+          status:"VERIFIED",
+          addressStatus
+        }));
+      } catch (error) {
+        if (client) {
+          try { await client.query("ROLLBACK"); } catch (_) {}
+        }
+        console.error("TRONLINK CALLBACK ERROR:", error.message);
+        if (!res.writableEnded) {
+          res.writeHead(400, {"Content-Type":"application/json"});
+          res.end(JSON.stringify({ok:false, message:"Callback verification failed"}));
+        }
+      } finally {
+        if (client) client.release();
+      }
+
+      return;
+    }
+
+    // =========================
+    // =========================
+    // AUTO TRADE CONTROL
     // =========================
     // AUTO TRADE CONTROL
     // =========================
@@ -3466,6 +4179,242 @@ const server = http.createServer(
     }
 
     // =========================
+
+    // SECURE TRONLINK LOGIN CHALLENGE
+    if (
+      req.method === "POST" &&
+      req.url === "/tronlink-auth/start"
+    ) {
+      const telegramUser = getTelegramUserFromRequest(req);
+
+      if (!telegramUser) {
+        res.writeHead(401, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Telegram authentication required"
+        }));
+        return;
+      }
+
+      try {
+        const account = await getOrCreateTelegramWallet(telegramUser);
+
+        if (!account || !account.user || !account.user.id) {
+          throw new Error("Telegram wallet unavailable");
+        }
+
+        const actionId = crypto.randomUUID();
+
+        await pool.query(
+          `INSERT INTO tronlink_auth_challenges
+           (action_id, user_id, purpose, status, expires_at)
+           VALUES ($1, $2, 'LOGIN', 'PENDING', NOW() + INTERVAL '5 minutes')`,
+          [actionId, account.user.id]
+        );
+
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+
+        res.end(JSON.stringify({
+          ok: true,
+          actionId,
+          action: "login",
+          callbackUrl: "https://ai-trader-backend-1-n7yv.onrender.com/tronlink-callback",
+          url: "https://majid276890000.github.io/ai-trader-miniapp/",
+          protocol: "TronLink",
+          version: "1.0",
+          chainId: "0x2b6653dc",
+          expiresIn: 300
+        }));
+      } catch (error) {
+        console.error("TRONLINK LOGIN START ERROR:", error.message);
+        res.writeHead(500, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Could not start TronLink authentication"
+        }));
+      }
+
+      return;
+    }
+
+
+    // SECURE TRONLINK AUTH STATUS
+    if (
+      req.method === "GET" &&
+      req.url.split("?")[0] === "/tronlink-auth/status"
+    ) {
+      const telegramUser = getTelegramUserFromRequest(req);
+
+      if (!telegramUser) {
+        res.writeHead(401, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Telegram authentication required"}));
+        return;
+      }
+
+      try {
+        const parsed = new URL(req.url, "http://localhost");
+        const actionId = parsed.searchParams.get("actionId") || "";
+
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(actionId)) {
+          res.writeHead(400, {"Content-Type":"application/json; charset=utf-8"});
+          res.end(JSON.stringify({ok:false, message:"Invalid actionId"}));
+          return;
+        }
+
+        const account = await getOrCreateTelegramWallet(telegramUser);
+        const result = await pool.query(
+          `SELECT purpose, status, verified_address, callback_code, expires_at
+           FROM tronlink_auth_challenges
+           WHERE action_id = $1 AND user_id = $2
+           LIMIT 1`,
+          [actionId, account.user.id]
+        );
+
+        if (!result.rows.length) {
+          res.writeHead(404, {"Content-Type":"application/json; charset=utf-8"});
+          res.end(JSON.stringify({ok:false, message:"Authentication request not found"}));
+          return;
+        }
+
+        const challenge = result.rows[0];
+
+        if (challenge.status === "PENDING" && new Date(challenge.expires_at) <= new Date()) {
+          await pool.query(
+            `UPDATE tronlink_auth_challenges
+             SET status = 'EXPIRED'
+             WHERE action_id = $1 AND user_id = $2 AND status = 'PENDING'`,
+            [actionId, account.user.id]
+          );
+          challenge.status = "EXPIRED";
+        }
+
+        res.writeHead(200, {
+          "Content-Type":"application/json; charset=utf-8",
+          "Cache-Control":"no-store"
+        });
+        res.end(JSON.stringify({
+          ok: true,
+          purpose: challenge.purpose,
+          status: challenge.status,
+          address: ["LOGIN_OK", "VERIFIED"].includes(challenge.status)
+            ? challenge.verified_address
+            : null,
+          callbackCode: challenge.callback_code
+        }));
+      } catch (error) {
+        console.error("TRONLINK AUTH STATUS ERROR:", error.message);
+        res.writeHead(500, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Could not check authentication status"}));
+      }
+
+      return;
+    }
+
+    // SECURE TRONLINK SIGN CHALLENGE
+    if (
+      req.method === "POST" &&
+      req.url === "/tronlink-auth/sign"
+    ) {
+      const telegramUser = getTelegramUserFromRequest(req);
+
+      if (!telegramUser) {
+        res.writeHead(401, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Telegram authentication required"}));
+        return;
+      }
+
+      try {
+        const body = await readJsonBody(req);
+        const loginActionId = String(body.actionId || "");
+
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(loginActionId)) {
+          res.writeHead(400, {"Content-Type":"application/json; charset=utf-8"});
+          res.end(JSON.stringify({ok:false, message:"Invalid login actionId"}));
+          return;
+        }
+
+        const account = await getOrCreateTelegramWallet(telegramUser);
+        if (!account || !account.user || !account.user.id) {
+          throw new Error("Telegram wallet unavailable");
+        }
+
+        const loginResult = await pool.query(
+          `UPDATE tronlink_auth_challenges
+           SET status = 'LOGIN_USED'
+           WHERE action_id = $1
+             AND user_id = $2
+             AND purpose = 'LOGIN'
+             AND status = 'LOGIN_OK'
+             AND verified_address IS NOT NULL
+             AND consumed_at IS NOT NULL
+             AND expires_at > NOW()
+           RETURNING verified_address`,
+          [loginActionId, account.user.id]
+        );
+
+        if (!loginResult.rows.length) {
+          res.writeHead(409, {"Content-Type":"application/json; charset=utf-8"});
+          res.end(JSON.stringify({ok:false, message:"Login challenge is invalid or already used"}));
+          return;
+        }
+
+        const address = String(loginResult.rows[0].verified_address);
+        if (!/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address)) {
+          throw new Error("Invalid login address");
+        }
+
+        const actionId = crypto.randomUUID();
+        const nonce = crypto.randomBytes(32).toString("hex");
+        const domain = "majid276890000.github.io";
+        const message = [
+          "AI-Trader Wallet Ownership Verification",
+          "Domain: " + domain,
+          "Address: " + address,
+          "Telegram User: " + String(telegramUser.id),
+          "Nonce: " + nonce,
+          "Purpose: Verify TRC20 withdrawal address ownership",
+          "Expires: " + new Date(Date.now() + 5 * 60 * 1000).toISOString()
+        ].join("\n");
+
+        await pool.query(
+          `INSERT INTO tronlink_auth_challenges
+           (action_id, user_id, purpose, expected_address,
+            challenge_message, status, expires_at)
+           VALUES ($1, $2, 'SIGN', $3, $4, 'PENDING',
+                   NOW() + INTERVAL '5 minutes')`,
+          [actionId, account.user.id, address, message]
+        );
+
+        res.writeHead(200, {
+          "Content-Type":"application/json; charset=utf-8",
+          "Cache-Control":"no-store"
+        });
+        res.end(JSON.stringify({
+          ok:true,
+          action:"sign",
+          actionId,
+          loginAddress:address,
+          signType:"signStr",
+          message,
+          callbackUrl:"https://ai-trader-backend-1-n7yv.onrender.com/tronlink-callback",
+          url:"https://majid276890000.github.io/ai-trader-miniapp/",
+          protocol:"TronLink",
+          version:"1.0",
+          chainId:"0x2b6653dc",
+          expiresIn:300
+        }));
+      } catch (error) {
+        console.error("TRONLINK SIGN START ERROR:", error.message);
+        res.writeHead(500, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Could not start signature verification"}));
+      }
+
+      return;
+    }
+
     // WALLET TRON ADDRESS
     // =========================
     if (
@@ -3509,6 +4458,16 @@ const server = http.createServer(
       req.method === "POST" &&
       req.url === "/wallet-tron-address"
     ) {
+      res.writeHead(410, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store"
+      });
+      res.end(JSON.stringify({
+        ok: false,
+        message: "Direct address submission disabled. Use TronLink signature verification."
+      }));
+      return;
+
       const telegramUser = getTelegramUserFromRequest(req);
 
       if (!telegramUser) {
@@ -3557,16 +4516,21 @@ const server = http.createServer(
           return;
         }
 
+        const adminAutoApprove = isAdminTelegramUser(telegramUser);
+        const addressStatus = adminAutoApprove ? "APPROVED" : "PENDING";
+
         const updated = await pool.query(
           `UPDATE wallets
            SET tron_address = $1,
                tron_network = 'TRC20',
-               tron_address_status = 'PENDING',
+               tron_address_status = $2,
                tron_address_updated_at = NOW(),
-               tron_address_approved_at = NULL,
-               tron_address_approved_by = NULL,
+               tron_address_approved_at =
+                 CASE WHEN $2 = 'APPROVED' THEN NOW() ELSE NULL END,
+               tron_address_approved_by =
+                 CASE WHEN $2 = 'APPROVED' THEN $3::BIGINT ELSE NULL END,
                updated_at = NOW()
-           WHERE id = $2
+           WHERE id = $4
            RETURNING
              tron_address,
              tron_network,
@@ -3574,6 +4538,8 @@ const server = http.createServer(
              tron_address_updated_at`,
           [
             address,
+            addressStatus,
+            adminAutoApprove ? String(telegramUser.id) : null,
             walletData.wallet.id
           ]
         );
@@ -3596,6 +4562,180 @@ const server = http.createServer(
         res.end(JSON.stringify({
           ok: false,
           message: "Could not save TRON wallet address"
+        }));
+      }
+
+      return;
+    }
+
+
+
+    // =========================
+    // SUBSCRIPTION STATUS API
+    // =========================
+    if (req.method === "GET" && req.url === "/subscription-status") {
+      const telegramUser = getTelegramUserFromRequest(req);
+
+      if (!telegramUser) {
+        res.writeHead(401, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Telegram authentication required"}));
+        return;
+      }
+
+      try {
+        const account = await getOrCreateTelegramWallet(telegramUser);
+        if (!account || !account.user) throw new Error("User not found");
+
+        const subscriptionResult = await pool.query(
+          "SELECT starts_at, expires_at FROM user_subscriptions WHERE user_id=$1 AND status='ACTIVE' ORDER BY expires_at DESC LIMIT 1",
+          [account.user.id]
+        );
+
+        const paymentResult = await pool.query(
+          "SELECT status, created_at FROM subscription_payments WHERE user_id=$1 ORDER BY created_at DESC LIMIT 1",
+          [account.user.id]
+        );
+
+        const subscription = subscriptionResult.rows[0] || null;
+        const payment = paymentResult.rows[0] || null;
+        const permanent = isAdminTelegramUser(telegramUser);
+        const active = permanent || (!!subscription && new Date(subscription.expires_at) > new Date());
+
+        res.writeHead(200, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({
+          ok:true,
+          active,
+          permanent,
+          startsAt: subscription ? subscription.starts_at : null,
+          expiresAt: permanent ? null : (subscription ? subscription.expires_at : null),
+          latestPaymentStatus: payment ? payment.status : null,
+          treasuryAddress: String(process.env.TRON_SUBSCRIPTION_ADDRESS || "").trim() || null
+        }));
+      } catch (error) {
+        console.error("SUBSCRIPTION STATUS ERROR:", error.message);
+        res.writeHead(500, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Could not load subscription status"}));
+      }
+      return;
+    }
+
+    // =========================
+    // SUBSCRIPTION PAYMENT API
+    // =========================
+    if (req.method === "POST" && req.url === "/subscription-payment") {
+      const telegramUser = getTelegramUserFromRequest(req);
+
+      if (!telegramUser) {
+        res.writeHead(401, {"Content-Type": "application/json; charset=utf-8"});
+        res.end(JSON.stringify({ok:false, message:"Telegram authentication required"}));
+        return;
+      }
+
+      try {
+        const body = await readJsonBody(req);
+        const txid = String(body.txid || "").trim().toLowerCase();
+        const subscriptionAddress = String(process.env.TRON_SUBSCRIPTION_ADDRESS || "").trim();
+
+        if (!/^[a-f0-9]{64}$/.test(txid)) {
+          res.writeHead(400, {"Content-Type":"application/json; charset=utf-8"});
+          res.end(JSON.stringify({ok:false, message:"شناسه تراکنش معتبر نیست"}));
+          return;
+        }
+
+        if (!subscriptionAddress) throw new Error("Subscription payment address is not configured");
+
+        const verified = await verifyTronUsdtDeposit({
+          blockchainTxid: txid,
+          destinationAddress: subscriptionAddress
+        });
+
+        if (!verified.verified || verified.amountRaw !== "15000000") {
+          res.writeHead(400, {"Content-Type":"application/json; charset=utf-8"});
+          res.end(JSON.stringify({
+            ok:false,
+            message: verified.verified
+              ? "مبلغ تراکنش باید دقیقاً ۱۵ تتر باشد"
+              : "تراکنش تأیید نشد: " + verified.reason
+          }));
+          return;
+        }
+
+        if (
+          String(verified.destination).toLowerCase() !==
+          String(subscriptionAddress).toLowerCase()
+        ) {
+          throw new Error("Verified destination does not match subscription payment address");
+        }
+
+        const account = await getOrCreateTelegramWallet(telegramUser);
+        if (!account || !account.user) throw new Error("Could not identify user");
+
+        const inserted = await pool.query(
+          `INSERT INTO subscription_payments
+           (user_id, telegram_id, txid, sender_address, destination_address, amount, currency, network)
+           VALUES ($1,$2,$3,$4,$5,15,'USDT','TRC20')
+           RETURNING id`,
+          [
+            account.user.id,
+            String(telegramUser.id),
+            txid,
+            verified.from,
+            verified.destination
+          ]
+        );
+
+        const paymentId = inserted.rows[0].id;
+        let adminNotified = false;
+
+        try {
+          if (telegramBot) {
+            const adminId = String(process.env.ADMIN_TELEGRAM_ID || "").trim();
+            if (adminId) {
+              await telegramBot.sendMessage(
+                adminId,
+                "💳 درخواست اشتراک جدید\\n" +
+                "شناسه پرداخت: " + paymentId + "\\n" +
+                "شناسه تلگرام: " + telegramUser.id + "\\n" +
+                "مبلغ: 15 USDT (TRC20)\\n" +
+                "فرستنده: " + verified.from + "\\n" +
+                "مقصد: " + verified.destination + "\\n" +
+                "تراکنش: https://tronscan.org/#/transaction/" + txid,
+                {
+                  reply_markup: {
+                    inline_keyboard: [[
+                      {text:"✅ تأیید پرداخت", callback_data:"sub_approve:" + paymentId},
+                      {text:"❌ رد پرداخت", callback_data:"sub_reject:" + paymentId}
+                    ]]
+                  }
+                }
+              );
+              adminNotified = true;
+            }
+          }
+        } catch (notifyError) {
+          console.error("ADMIN NOTIFICATION ERROR:", notifyError.message);
+        }
+
+        res.writeHead(200, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({
+          ok:true,
+          status:"PENDING_ADMIN",
+          paymentId,
+          adminNotified,
+          message: adminNotified
+            ? "پرداخت ثبت شد و برای مدیر ارسال شد"
+            : "پرداخت ثبت شد؛ اطلاع‌رسانی مدیر انجام نشد"
+        }));
+
+      } catch (error) {
+        const duplicate = error.code === "23505";
+        console.error("SUBSCRIPTION PAYMENT ERROR:", error.message);
+        res.writeHead(duplicate ? 409 : 500, {"Content-Type":"application/json; charset=utf-8"});
+        res.end(JSON.stringify({
+          ok:false,
+          message: duplicate
+            ? "این تراکنش قبلاً ثبت شده است"
+            : "ثبت پرداخت انجام نشد؛ لطفاً بعداً دوباره تلاش کنید"
         }));
       }
 
@@ -6103,6 +7243,357 @@ if (confirmUrl.pathname === "/wallet-confirm-withdraw") {
     }
 
     // =========================
+
+
+    // =========================
+    // ADMIN REJECT FIAT WITHDRAWAL
+    // =========================
+    if (
+      req.method === "POST" &&
+      req.url === "/admin/wallet-withdraw-fiat-fail"
+    ) {
+      const adminUser = getTelegramUserFromRequest(req);
+
+      if (!adminUser || !isAdminTelegramUser(adminUser)) {
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Admin access required"
+        }));
+        return;
+      }
+
+      let client;
+      let transactionStarted = false;
+
+      try {
+        const body = await readJsonBody(req);
+        const transactionId = Number(body.transactionId);
+        const reason = String(body.reason || "").trim();
+
+        if (!Number.isSafeInteger(transactionId) || transactionId <= 0 || !reason) {
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Invalid transactionId or rejection reason"
+          }));
+          return;
+        }
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        const txResult = await client.query(`
+          SELECT id, user_id, amount, currency, status
+          FROM wallet_transactions
+          WHERE id = $1 AND type = 'WITHDRAW_FIAT'
+          FOR UPDATE
+        `, [transactionId]);
+
+        if (!txResult.rows.length || txResult.rows[0].status !== "PENDING") {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Fiat withdrawal not found or not pending"
+          }));
+          return;
+        }
+
+        const withdrawal = txResult.rows[0];
+
+        const walletResult = await client.query(`
+          SELECT id FROM wallets
+          WHERE user_id = $1
+          FOR UPDATE
+        `, [withdrawal.user_id]);
+
+        if (!walletResult.rows.length) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Wallet not found"
+          }));
+          return;
+        }
+
+        const unlockResult = await client.query(`
+          UPDATE wallets
+          SET locked_balance = locked_balance - $1::numeric,
+              updated_at = NOW()
+          WHERE id = $2
+            AND locked_balance >= $1::numeric
+            AND $1::numeric > 0
+          RETURNING balance, locked_balance
+        `, [String(withdrawal.amount), walletResult.rows[0].id]);
+
+        if (!unlockResult.rows.length) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Locked balance is inconsistent; reconciliation required"
+          }));
+          return;
+        }
+
+        const updateResult = await client.query(`
+          UPDATE wallet_transactions
+          SET status = 'FAILED',
+              processed_at = NOW(),
+              error_message = $1
+          WHERE id = $2
+            AND type = 'WITHDRAW_FIAT'
+            AND status = 'PENDING'
+          RETURNING id, user_id, amount, currency, status, processed_at
+        `, [reason, transactionId]);
+
+        if (!updateResult.rows.length) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Withdrawal status changed; no balance was unlocked"
+          }));
+          return;
+        }
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        res.end(JSON.stringify({
+          ok: true,
+          message: "Fiat withdrawal rejected and locked balance released",
+          withdrawal: updateResult.rows[0],
+          wallet: unlockResult.rows[0]
+        }));
+      } catch (error) {
+        if (client && transactionStarted) {
+          try {
+            await client.query("ROLLBACK");
+          } catch (_) {}
+        }
+
+        console.log("ADMIN REJECT FIAT WITHDRAWAL ERROR:", error.message);
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Could not reject fiat withdrawal"
+        }));
+      } finally {
+        if (client) client.release();
+      }
+      return;
+    }
+
+    // =========================
+    // ADMIN PENDING FIAT WITHDRAWALS
+    // =========================
+    if (
+      req.method === "GET" &&
+      req.url === "/admin/wallet-withdraw-fiat-pending"
+    ) {
+      const adminUser = getTelegramUserFromRequest(req);
+
+      if (!adminUser || !isAdminTelegramUser(adminUser)) {
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Admin access required"
+        }));
+        return;
+      }
+
+      try {
+        const result = await pool.query(`
+          SELECT
+            wt.id, wt.user_id, u.telegram_id,
+            wt.amount, wt.currency, wt.status,
+            wt.fiat_amount, wt.withdrawal_method,
+            wt.account_holder, wt.iban, wt.exchange_rate,
+            wt.created_at, wt.processed_at, wt.error_message
+          FROM wallet_transactions wt
+          JOIN users u ON u.id = wt.user_id
+          WHERE wt.type = 'WITHDRAW_FIAT'
+            AND wt.status = 'PENDING'
+          ORDER BY wt.created_at ASC
+        `);
+
+        res.end(JSON.stringify({
+          ok: true,
+          count: result.rows.length,
+          withdrawals: result.rows
+        }));
+      } catch (error) {
+        console.log("ADMIN PENDING FIAT WITHDRAWALS ERROR:", error.message);
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Could not load pending fiat withdrawals"
+        }));
+      }
+      return;
+    }
+
+    // =========================
+    // ADMIN COMPLETE FIAT WITHDRAWAL
+    // =========================
+    if (
+      req.method === "POST" &&
+      req.url === "/admin/wallet-withdraw-fiat-complete"
+    ) {
+      const adminUser = getTelegramUserFromRequest(req);
+
+      if (!adminUser || !isAdminTelegramUser(adminUser)) {
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Admin access required"
+        }));
+        return;
+      }
+
+      let client;
+      let transactionStarted = false;
+
+      try {
+        const body = await readJsonBody(req);
+        const transactionId = Number(body.transactionId);
+
+        if (!Number.isSafeInteger(transactionId) || transactionId <= 0) {
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Invalid transactionId"
+          }));
+          return;
+        }
+
+        client = await pool.connect();
+        await client.query("BEGIN");
+        transactionStarted = true;
+
+        const txResult = await client.query(`
+          SELECT id, user_id, amount, currency, status, fiat_amount,
+                 account_holder, iban
+          FROM wallet_transactions
+          WHERE id = $1
+            AND type = 'WITHDRAW_FIAT'
+          FOR UPDATE
+        `, [transactionId]);
+
+        if (txResult.rows.length === 0) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Fiat withdrawal not found"
+          }));
+          return;
+        }
+
+        const withdrawal = txResult.rows[0];
+
+        if (withdrawal.status !== "PENDING") {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Fiat withdrawal is not pending",
+            status: withdrawal.status
+          }));
+          return;
+        }
+
+        const amount = String(withdrawal.amount);
+
+        const walletResult = await client.query(`
+          SELECT id, balance, locked_balance
+          FROM wallets
+          WHERE user_id = $1
+          FOR UPDATE
+        `, [withdrawal.user_id]);
+
+        if (walletResult.rows.length === 0) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Wallet not found"
+          }));
+          return;
+        }
+
+        const wallet = walletResult.rows[0];
+
+        const balanceUpdate = await client.query(`
+          UPDATE wallets
+          SET
+            balance = balance - $1::numeric,
+            locked_balance = locked_balance - $1::numeric,
+            updated_at = NOW()
+          WHERE id = $2
+            AND balance >= $1::numeric
+            AND locked_balance >= $1::numeric
+            AND $1::numeric > 0
+          RETURNING balance, locked_balance
+        `, [amount, wallet.id]);
+
+        if (balanceUpdate.rows.length === 0) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Wallet balance is inconsistent; reconciliation required"
+          }));
+          return;
+        }
+
+        const updateResult = await client.query(`
+          UPDATE wallet_transactions
+          SET
+            status = 'COMPLETED',
+            processed_at = NOW(),
+            error_message = NULL
+          WHERE id = $1
+            AND type = 'WITHDRAW_FIAT'
+            AND status = 'PENDING'
+          RETURNING id, user_id, amount, currency, fiat_amount,
+                    account_holder, iban, status, processed_at
+        `, [transactionId]);
+
+        if (updateResult.rows.length === 0) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+          res.end(JSON.stringify({
+            ok: false,
+            message: "Withdrawal status changed; no balance was settled"
+          }));
+          return;
+        }
+
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        res.end(JSON.stringify({
+          ok: true,
+          message: "Fiat withdrawal marked completed",
+          withdrawal: updateResult.rows[0],
+          wallet: balanceUpdate.rows[0]
+        }));
+      } catch (error) {
+        if (client && transactionStarted) {
+          try {
+            await client.query("ROLLBACK");
+          } catch (_) {}
+        }
+
+        console.log("ADMIN COMPLETE FIAT WITHDRAWAL ERROR:", error.message);
+        res.end(JSON.stringify({
+          ok: false,
+          message: "Could not complete fiat withdrawal"
+        }));
+      } finally {
+        if (client) client.release();
+      }
+      return;
+    }
+
     // ADMIN START WITHDRAWAL PROCESSING
     // =========================
     if (
@@ -7156,6 +8647,7 @@ if (confirmUrl.pathname === "/wallet-confirm-withdraw") {
 // =========================
 let autoTradeCycleRunning = false;
 
+if (process.env.DISABLE_AUTO_TRADE !== "true") {
 setInterval(async () => {
   if (autoTradeCycleRunning) {
     console.log("AUTO TRADE SKIP: previous cycle still running");
@@ -7173,15 +8665,116 @@ setInterval(async () => {
     autoTradeCycleRunning = false;
   }
 }, 15000);
+} else {
+  console.log("AUTO TRADE TIMER DISABLED");
+}
+
+// =========================
+
+// SUBSCRIPTION ADMIN CALLBACK
+// =========================
+if (telegramBot) {
+  telegramBot.on("callback_query", async (query) => {
+    const data = String(query.data || "");
+    const match = data.match(/^sub_(approve|reject):(\d+)$/);
+
+    if (!match) return;
+
+    const adminId = String(process.env.ADMIN_TELEGRAM_ID || "");
+    if (!adminId || String(query.from.id) !== adminId) {
+      await telegramBot.answerCallbackQuery(query.id, {
+        text: "دسترسی مدیر ندارید",
+        show_alert: true
+      });
+      return;
+    }
+
+    const action = match[1];
+    const paymentId = match[2];
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      const paymentResult = await client.query(
+        "SELECT * FROM subscription_payments WHERE id=$1 FOR UPDATE",
+        [paymentId]
+      );
+      const payment = paymentResult.rows[0];
+
+      if (!payment || payment.status !== "PENDING_ADMIN") {
+        await client.query("ROLLBACK");
+        await telegramBot.answerCallbackQuery(query.id, {
+          text: "این پرداخت قبلاً بررسی شده یا وجود ندارد",
+          show_alert: true
+        });
+        return;
+      }
+
+      if (action === "approve") {
+        await client.query(
+          "SELECT id FROM users WHERE id=$1 FOR UPDATE",
+          [payment.user_id]
+        );
+
+        const expiryResult = await client.query(
+          "SELECT GREATEST(NOW(), COALESCE(MAX(expires_at), NOW())) AS start_at FROM user_subscriptions WHERE user_id=$1 AND status='ACTIVE'",
+          [payment.user_id]
+        );
+        const startAt = expiryResult.rows[0].start_at;
+
+        await client.query(
+          "INSERT INTO user_subscriptions (user_id, payment_id, starts_at, expires_at) VALUES ($1,$2,$3,$3::timestamptz + INTERVAL '90 days')",
+          [payment.user_id, payment.id, startAt]
+        );
+
+        await client.query(
+          "UPDATE subscription_payments SET status='APPROVED', reviewed_by=$2, reviewed_at=NOW() WHERE id=$1",
+          [payment.id, query.from.id]
+        );
+      } else {
+        await client.query(
+          "UPDATE subscription_payments SET status='REJECTED', reviewed_by=$2, reviewed_at=NOW() WHERE id=$1",
+          [payment.id, query.from.id]
+        );
+      }
+
+      await client.query("COMMIT");
+
+      await telegramBot.answerCallbackQuery(query.id, {
+        text: action === "approve" ? "پرداخت تأیید شد" : "پرداخت رد شد"
+      });
+
+      await telegramBot.sendMessage(
+        query.message.chat.id,
+        action === "approve"
+          ? "✅ اشتراک ۹۰ روزه فعال شد."
+          : "❌ پرداخت رد شد."
+      );
+
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      console.error("SUBSCRIPTION REVIEW ERROR:", error.message);
+      await telegramBot.answerCallbackQuery(query.id, {
+        text: "خطا در بررسی پرداخت",
+        show_alert: true
+      }).catch(() => {});
+    } finally {
+      client.release();
+    }
+  });
+}
 
 // =========================
 // Start Server
 // =========================
-server.listen(
-  PORT,
-  () => {
-    console.log(
-      `AI-Trader Backend running on port ${PORT}`
-    );
-  }
-);
+initDatabase()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log(`AI-Trader Backend running on port ${PORT}`);
+    });
+  })
+  .catch(error => {
+    console.error("FATAL: DATABASE INIT FAILED. SERVER NOT STARTED:", error.message);
+    process.exit(1);
+  });
