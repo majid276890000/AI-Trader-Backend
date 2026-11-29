@@ -68,3 +68,5 @@ bot.on("message", (msg) => {
 });
 
 console.log("Telegram Bot is running...");
+
+module.exports = bot;
