@@ -6,6 +6,22 @@ const bot = new TelegramBot(TOKEN, {
   polling: true
 });
 
+bot.on("polling_error", (error) => {
+  console.error("TELEGRAM POLLING ERROR:", {
+    message: error.message,
+    code: error.code,
+    stack: error.stack,
+    cause: error.cause,
+    errors: error.errors?.map(e => ({
+      message: e.message,
+      code: e.code,
+      address: e.address,
+      port: e.port,
+      syscall: e.syscall
+    }))
+  });
+});
+
 const menu = {
   reply_markup: {
     keyboard: [
