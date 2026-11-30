@@ -92,6 +92,19 @@ function isAdminTelegramUser(telegramUser) {
 }
 
 
+async function isAdminAutoTradeUser(userId) {
+  const adminId = String(process.env.ADMIN_TELEGRAM_ID || "").trim();
+  if (!adminId) return false;
+
+  const result = await pool.query(
+    "SELECT 1 FROM users WHERE id = $1 AND telegram_id = $2 LIMIT 1",
+    [userId, adminId]
+  );
+
+  return result.rows.length === 1;
+}
+
+
 async function getOrCreateTelegramWallet(telegramUser) {
   if (!telegramUser || !telegramUser.id) {
     return null;
@@ -1383,7 +1396,8 @@ async function getAutoTradeUsers() {
       INNER JOIN wallets w
         ON w.user_id = u.id
       WHERE w.auto_trade_enabled = TRUE
-    `);
+        AND u.telegram_id = $1
+    `, [String(process.env.ADMIN_TELEGRAM_ID || "").trim()]);
 
   return result.rows;
 }
@@ -1409,6 +1423,16 @@ async function isAutoTradeEnabled(userId) {
 // Auto Trade Real SELL
 // =========================
 async function executeAutoTradeSell(userId) {
+  if (!(await isAdminAutoTradeUser(userId))) {
+    console.log("AUTO TRADE BLOCKED: non-owner SELL");
+    return {
+      ok: false,
+      action: "SELL_BLOCKED",
+      message: "Auto trading is restricted to the owner account"
+    };
+  }
+
+
   if (!REAL_TRADE_ENABLED) {
     console.log("REAL TRADE DISABLED - SELL SKIPPED");
     return {
@@ -2226,6 +2250,16 @@ async function placeWallexOtcBuy(amount, onRequestStart = () => {}) {
 // Auto Trade Real BUY
 // =========================
 async function executeAutoTradeBuy(userId, maxAmount) {
+  if (!(await isAdminAutoTradeUser(userId))) {
+    console.log("AUTO TRADE BLOCKED: non-owner BUY");
+    return {
+      ok: false,
+      action: "BUY_BLOCKED",
+      message: "Auto trading is restricted to the owner account"
+    };
+  }
+
+
   if (!REAL_TRADE_ENABLED) {
     console.log("REAL TRADE DISABLED - BUY SKIPPED");
     return {
